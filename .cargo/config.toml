@@ -1,0 +1,6 @@
+# 本机没有 Visual Studio（MSVC 链接器），所以宿主侧（build script、单元测试）
+# 用 GNU 工具链 + Rust 自带的 rust-lld 自包含链接。产物仍然是同一份 wasm32-wasip2 组件。
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-Clinker=rust-lld", "-Clink-self-contained=yes"]
+
+# wasm 组件由 wasm-component-ld 生成，保持默认。

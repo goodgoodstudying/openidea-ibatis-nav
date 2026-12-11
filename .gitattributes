@@ -1,0 +1,4 @@
+* text=auto
+*.wasm binary
+*.wit text eol=lf
+*.rs text eol=lf

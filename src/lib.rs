@@ -1,0 +1,487 @@
+//! iBATIS 2.x sqlMap 导航插件（OpenIDEA）。
+//!
+//! 解决 iBATIS 2.x 项目里最常见的一条手写字符串约定：
+//!
+//! ```java
+//! dao.queryAll("UserMapper.queryById", map);
+//! ```
+//!
+//! 对应 `UserMapper.xml` 里的：
+//!
+//! ```xml
+//! <sqlMap namespace="UserMapper">
+//!     <select id="queryById" parameterClass="java.util.HashMap">
+//! ```
+//!
+//! 能力：
+//! * Java 侧字面量 `"命名空间.语句id"` → XML 语句 `id`（Ctrl+Click / Go to Definition）；
+//! * XML 侧语句 `id` → 项目里所有调用点（可多选），`resultMap="…"` → `resultMap id`；
+//! * Java 侧 `"命名空间.` 之后的语句 id 补全；
+//! * 两侧编辑区左侧的 gutter 跳转箭头。
+//!
+//! 两个方向走的是不同的数据源，这一点决定了实现方式：
+//! * **Java → XML** 只需工程索引（`find_files`）+ 读文件，毫秒级；
+//! * **XML → Java** 必须全项目文本搜索（`search_text`），而编辑器 provider 只有
+//!   50ms 软预算、500ms 硬中断。所以这里不按语句逐条搜，而是**按命名空间一次搜完**
+//!   全部 `"namespace.` 前缀命中并缓存；即便某次调用因为超预算被宿主丢弃，缓存也
+//!   已经填好，下一次点击就是纯内存命中。
+
+mod java;
+mod sqlmap;
+mod text;
+
+use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, LineMarker, Providers};
+use openidea_plugin::{
+    Error, Invocation, Location, Plugin, Position, Project, Range, TextQuery, host, register_plugin,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use java::{key_of, scan_literals};
+use sqlmap::SqlMap;
+use text::{col_to_byte, contains, Positions};
+
+/// 找不到对应 XML 的命名空间，这次多久之内不再重复查找。
+const NEGATIVE_TTL: Duration = Duration::from_secs(30);
+/// 每个工程最多缓存多少个命名空间的解析结果。
+const MAX_NAMESPACES: usize = 2048;
+/// 一次预热最多收多少个调用点。
+const MAX_USAGES: u32 = 2_000;
+/// 一个文件最多返回多少个 gutter 箭头。
+const MAX_MARKERS: usize = 80;
+
+/// 一个工程的缓存，工程文件一改（`generation` 变化）整体失效。
+#[derive(Default)]
+struct Cache {
+    generation: u64,
+    /// 命名空间 → (查询时间, 命中的 XML 路径)。
+    namespaces: BTreeMap<String, (Instant, Option<String>)>,
+    /// XML 路径 → 已解析内容。
+    files: BTreeMap<String, Arc<SqlMap>>,
+    /// `命名空间.语句id` → Java 调用点。
+    usages: BTreeMap<String, Vec<Location>>,
+    /// 已经做过「整命名空间预热」的命名空间。
+    warmed: BTreeSet<String>,
+}
+
+#[derive(Default)]
+pub struct IbatisNavigator {
+    caches: BTreeMap<String, Cache>,
+}
+
+impl IbatisNavigator {
+    fn reset_if_stale(&mut self, root: &str, generation: u64) {
+        let cache = self.caches.entry(root.to_owned()).or_default();
+        if cache.generation != generation {
+            cache.generation = generation;
+            cache.namespaces.clear();
+            cache.files.clear();
+            cache.usages.clear();
+            cache.warmed.clear();
+        }
+    }
+
+    /// 读并解析一个 XML，同一工程代次内按路径缓存。
+    fn load(&mut self, project: &Project, root: &str, path: &str) -> Option<Arc<SqlMap>> {
+        if let Some(map) = self.caches.get(root).and_then(|c| c.files.get(path)) {
+            return Some(map.clone());
+        }
+        let text = project.read_file(path).ok()?;
+        let map = Arc::new(sqlmap::parse(&text));
+        if let Some(cache) = self.caches.get_mut(root) {
+            cache.files.insert(path.to_owned(), map.clone());
+        }
+        Some(map)
+    }
+
+    /// 命名空间对应的 sqlMap 文件。
+    ///
+    /// 先按文件名猜（`UserMapper` → `**/UserMapper.xml`，走工程索引，最便宜），
+    /// 猜不到再在全项目 XML 里搜 `namespace="…"`（命名空间与文件名不一致的工程）。
+    fn sql_map(&mut self, project: &Project, ns: &str) -> Option<(String, Arc<SqlMap>)> {
+        let root = project.root().ok()?;
+        let generation = project.generation().unwrap_or(0);
+        self.reset_if_stale(&root, generation);
+
+        if let Some((at, hit)) = self.caches.get(&root).and_then(|c| c.namespaces.get(ns)) {
+            match hit {
+                Some(path) => {
+                    let path = path.clone();
+                    if let Some(map) = self.load(project, &root, &path) {
+                        return Some((path, map));
+                    }
+                }
+                None if at.elapsed() < NEGATIVE_TTL => return None,
+                None => {}
+            }
+        }
+
+        let mut hit: Option<(String, Arc<SqlMap>)> = None;
+        if java::is_namespace(ns) {
+            for path in project.find_files(&format!("**/{ns}.xml"), 8).unwrap_or_default() {
+                if let Some(map) = self.load(project, &root, &path)
+                    && map.namespace.as_ref().is_some_and(|n| n.name == ns)
+                {
+                    hit = Some((path, map));
+                    break;
+                }
+            }
+        }
+        if hit.is_none()
+            && let Ok(found) = project.search_text(&namespace_query(ns), 32)
+        {
+            for m in &found.matches {
+                let path = m.location.path.clone();
+                if let Some(map) = self.load(project, &root, &path)
+                    && map.namespace.as_ref().is_some_and(|n| n.name == ns)
+                {
+                    hit = Some((path, map));
+                    break;
+                }
+            }
+        }
+
+        if let Some(cache) = self.caches.get_mut(&root) {
+            if cache.namespaces.len() >= MAX_NAMESPACES {
+                cache.namespaces.retain(|_, (at, hit)| hit.is_some() && at.elapsed() < NEGATIVE_TTL);
+            }
+            cache.namespaces.insert(ns.to_owned(), (Instant::now(), hit.as_ref().map(|(p, _)| p.clone())));
+        }
+        hit
+    }
+
+    /// 把一个命名空间的全部调用点一次性查好（一条前缀搜索覆盖所有语句）。
+    ///
+    /// 搜索本身可能要 100ms 上下，编辑路径上这次结果会被宿主丢弃，但缓存是留下了；
+    /// 之后任何一次 `definition` / `line_markers` 都是纯内存命中。
+    fn warm(&mut self, project: &Project, root: &str, ns: &str) {
+        if self.caches.get(root).is_some_and(|c| c.warmed.contains(ns)) {
+            return;
+        }
+        let query = TextQuery {
+            pattern: format!("\"{ns}."),
+            regex: false,
+            case_sensitive: true,
+            whole_word: false,
+            include: vec!["**/*.java".into()],
+            ..Default::default()
+        };
+        // 失败（多半是被 500ms 硬中断）就先不标记，下次再试。
+        let Ok(found) = project.search_text(&query, MAX_USAGES) else {
+            return;
+        };
+
+        let mut by_key: BTreeMap<String, Vec<Location>> = BTreeMap::new();
+        for m in &found.matches {
+            let line = m.location.range.start.line;
+            let Some(byte) = col_to_byte(&m.line, m.location.range.start.character) else {
+                continue;
+            };
+            let Some((id, col)) = java::id_at(ns, &m.line, byte) else {
+                continue;
+            };
+            let path = m.location.path.clone();
+            let range = Range::new(Position::new(line, col), Position::new(line, col + text::utf16_len(&id)));
+            let entry: &mut Vec<Location> = by_key.entry(format!("{ns}.{id}")).or_default();
+            if !entry.iter().any(|l| l.path == path && l.range.start == range.start) {
+                entry.push(Location { path, range });
+            }
+        }
+
+        // 该命名空间下没有命中的语句统一记成空结果，避免以后重复搜索。
+        let mut empty_keys = Vec::new();
+        if let Some((_, map)) = self.sql_map(project, ns) {
+            for stmt in &map.statements {
+                empty_keys.push(format!("{ns}.{}", stmt.name));
+            }
+        }
+        if let Some(cache) = self.caches.get_mut(root) {
+            for key in empty_keys {
+                cache.usages.entry(key).or_default();
+            }
+            for (key, locations) in by_key {
+                cache.usages.insert(key, locations);
+            }
+            cache.warmed.insert(ns.to_owned());
+        }
+    }
+
+    /// `命名空间.语句id` 的 Java 调用点：优先用缓存，冷启动时先做一次整命名空间预热。
+    fn usages(&mut self, project: &Project, ns: &str, id: &str) -> Vec<Location> {
+        let Ok(root) = project.root() else {
+            return Vec::new();
+        };
+        let generation = project.generation().unwrap_or(0);
+        self.reset_if_stale(&root, generation);
+        let key = format!("{ns}.{id}");
+        if let Some(hit) = self.caches.get(&root).and_then(|c| c.usages.get(&key)) {
+            return hit.clone();
+        }
+        self.warm(project, &root, ns);
+        self.caches.get(&root).and_then(|c| c.usages.get(&key)).cloned().unwrap_or_default()
+    }
+
+    /// 光标处的语句 id → Java 调用点。
+    fn xml_definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
+        let map = sqlmap::parse(&doc.text);
+        let Some(ns) = map.namespace.as_ref().map(|n| n.name.clone()) else {
+            return Vec::new();
+        };
+        let Some(project) = host::project_of(&doc.path) else {
+            return Vec::new();
+        };
+        if let Some(stmt) = map.statements.iter().find(|s| contains(s.range, at)) {
+            return self.usages(&project, &ns, &stmt.name);
+        }
+        // `resultMap="x"` 或 `resultMap="命名空间.x"`：本文件或另一个 sqlMap 里的定义。
+        if let Some(r) = map.result_refs.iter().find(|r| contains(r.range, at)) {
+            let (target_ns, id) = match r.name.rsplit_once('.') {
+                Some((ns, id)) => (ns.to_owned(), id.to_owned()),
+                None => (ns.clone(), r.name.clone()),
+            };
+            if target_ns == ns {
+                if let Some(def) = map.result_maps.iter().find(|d| d.name == id) {
+                    return vec![Location { path: doc.path.clone(), range: def.range }];
+                }
+            } else if let Some((path, other)) = self.sql_map(&project, &target_ns)
+                && let Some(def) = other.result_maps.iter().find(|d| d.name == id)
+            {
+                return vec![Location { path, range: def.range }];
+            }
+        }
+        Vec::new()
+    }
+
+    /// Java 里的 `"命名空间.语句id"` → XML 语句 id。
+    fn java_definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
+        let literals = scan_literals(&doc.text);
+        let mut positions = Positions::new(&doc.text);
+        for lit in &literals {
+            if !contains(positions.range(lit.start, lit.end), at) {
+                continue;
+            }
+            let Some((ns, id)) = key_of(&lit.text) else {
+                return Vec::new();
+            };
+            let Some(project) = host::project_of(&doc.path) else {
+                return Vec::new();
+            };
+            let Some((path, map)) = self.sql_map(&project, ns) else {
+                return Vec::new();
+            };
+            return map
+                .statements
+                .iter()
+                .filter(|s| s.name == id)
+                .map(|s| Location { path: path.clone(), range: s.range })
+                .collect();
+        }
+        Vec::new()
+    }
+
+    /// Java 侧：每个能解析的 key 一个箭头，指向 XML 语句 id。
+    fn java_markers(&mut self, doc: &Document) -> Vec<LineMarker> {
+        let Some(project) = host::project_of(&doc.path) else {
+            return Vec::new();
+        };
+        let literals = scan_literals(&doc.text);
+        let mut positions = Positions::new(&doc.text);
+        let mut out = Vec::new();
+        for lit in &literals {
+            if out.len() >= MAX_MARKERS {
+                break;
+            }
+            let Some((ns, id)) = key_of(&lit.text) else {
+                continue;
+            };
+            let start = positions.of(lit.start);
+            let Some((path, map)) = self.sql_map(&project, ns) else {
+                continue;
+            };
+            let Some(stmt) = map.statements.iter().find(|s| s.name == id) else {
+                continue;
+            };
+            let file = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
+            out.push(LineMarker {
+                line: start.line,
+                icon: Some("implemented".into()),
+                tooltip: format!("跳转到 {file}: {id}"),
+                target: Some(Location { path: path.clone(), range: stmt.range }),
+            });
+        }
+        out
+    }
+
+    /// XML 侧：语句 id 一个箭头，指向第一个 Java 调用点。
+    ///
+    /// 顺带承担预热：宿主在打开/编辑 XML 时会调用 `line_markers`，这里把整个命名空间
+    /// 的调用点查好，用户真正 Ctrl+Click 时就是缓存命中。
+    fn xml_markers(&mut self, doc: &Document) -> Vec<LineMarker> {
+        let map = sqlmap::parse(&doc.text);
+        let Some(ns) = map.namespace.as_ref().map(|n| n.name.clone()) else {
+            return Vec::new();
+        };
+        let Some(project) = host::project_of(&doc.path) else {
+            return Vec::new();
+        };
+        let Ok(root) = project.root() else {
+            return Vec::new();
+        };
+        self.reset_if_stale(&root, project.generation().unwrap_or(0));
+        let warm = !self.caches.get(&root).is_some_and(|c| c.warmed.contains(&ns));
+        if warm {
+            self.warm(&project, &root, &ns);
+        }
+        if warm {
+            // 预热这次很可能是超预算被丢弃的：先不给箭头，下一次就有数据了。
+            return Vec::new();
+        }
+        let Some(cache) = self.caches.get(&root) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for stmt in &map.statements {
+            if out.len() >= MAX_MARKERS {
+                break;
+            }
+            let Some(first) = cache.usages.get(&format!("{ns}.{}", stmt.name)).and_then(|v| v.first()) else {
+                continue;
+            };
+            let file = first.path.rsplit(['/', '\\']).next().unwrap_or(&first.path).to_owned();
+            out.push(LineMarker {
+                line: stmt.range.start.line,
+                icon: Some("implementing".into()),
+                tooltip: format!("{} 处调用，跳转到 {file}:{}", cache.usages[&format!("{ns}.{}", stmt.name)].len(), first.range.start.line + 1),
+                target: Some(first.clone()),
+            });
+        }
+        out
+    }
+}
+
+/// 在项目里按 `namespace="…"` 找 sqlMap 文件。
+fn namespace_query(ns: &str) -> TextQuery {
+    let mut escaped = String::with_capacity(ns.len() + 8);
+    for c in ns.chars() {
+        if r"\.+*?()|[]{}^$#&-~".contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    TextQuery {
+        pattern: format!(r#"namespace\s*=\s*["']{escaped}["']"#),
+        regex: true,
+        case_sensitive: true,
+        include: vec!["**/*.xml".into()],
+        ..Default::default()
+    }
+}
+
+impl Providers for IbatisNavigator {
+    fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
+        if doc.language == "xml" { self.xml_definition(doc, at) } else { self.java_definition(doc, at) }
+    }
+
+    fn line_markers(&mut self, doc: &Document) -> Vec<LineMarker> {
+        if doc.language == "xml" {
+            self.xml_markers(doc)
+        } else if doc.language == "java" {
+            self.java_markers(doc)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn completion(&mut self, doc: &Document, at: Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
+        if doc.language != "java" {
+            return Vec::new();
+        }
+        let literals = scan_literals(&doc.text);
+        let mut positions = Positions::new(&doc.text);
+        for lit in &literals {
+            let range = positions.range(lit.start, lit.end);
+            if !contains(range, at) {
+                continue;
+            }
+            // 只有已经敲到 `命名空间.` 之后才提示语句 id。
+            let Some((ns, typed)) = lit.text.rsplit_once('.') else {
+                return Vec::new();
+            };
+            if !java::is_namespace(ns) || !typed.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+                return Vec::new();
+            }
+            let Some(project) = host::project_of(&doc.path) else {
+                return Vec::new();
+            };
+            let Some((_, map)) = self.sql_map(&project, ns) else {
+                return Vec::new();
+            };
+            return map
+                .statements
+                .iter()
+                .filter(|s| s.name.starts_with(typed))
+                .map(|s| CompletionItem {
+                    replace: Some(range),
+                    detail: Some(ns.to_owned()),
+                    ..CompletionItem::new(&format!("{ns}.{}", s.name), CompletionKind::Function)
+                })
+                .collect();
+        }
+        Vec::new()
+    }
+}
+
+impl Plugin for IbatisNavigator {
+    fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+        Err(Error::NotFound(format!("command {id}")))
+    }
+}
+
+register_plugin!(IbatisNavigator, providers);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一个最小的 iBATIS 工程样例：XML + 两个调用点。
+    const XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<sqlMap namespace="UserMapper">
+    <select id="queryById" parameterClass="java.util.HashMap">
+        select * from T_USER
+    </select>
+    <select id="unused" parameterClass="java.util.HashMap">select 1</select>
+</sqlMap>"#;
+
+    const JAVA: &str = r#"
+class ServiceUserMapper {
+    void a() { dao.queryAll("UserMapper.queryById", map); }
+    void b() { dao.queryAll("UserMapper.queryById", map); }
+    void c() { dao.delete("UserMapper.delete", map); }
+}
+"#;
+
+    #[test]
+    fn parses_fixture_pair() {
+        let map = sqlmap::parse(XML);
+        assert_eq!(map.namespace.unwrap().name, "UserMapper");
+        assert_eq!(map.statements.len(), 2);
+        let keys: Vec<String> = scan_literals(JAVA)
+            .into_iter()
+            .filter_map(|l| key_of(&l.text).map(|(ns, id)| format!("{ns}.{id}")))
+            .collect();
+        assert_eq!(keys, ["UserMapper.queryById", "UserMapper.queryById", "UserMapper.delete"]);
+    }
+
+    #[test]
+    fn java_literal_covers_caret() {
+        let text = JAVA;
+        let literals = scan_literals(text);
+        let mut positions = Positions::new(text);
+        let target = literals[0].clone();
+        let range = positions.range(target.start, target.end);
+        assert!(contains(range, range.start));
+        assert!(contains(range, Position::new(range.start.line, range.start.character + 3)));
+        assert!(!contains(range, Position::new(range.start.line, range.start.character.saturating_sub(2))));
+    }
+}

@@ -1,0 +1,18 @@
+id = "aibz.ibatis-nav"
+name = "iBATIS Navigator"
+version = "0.2.1"
+description = "iBATIS 2.x sqlMap 双向跳转：Java 里的 \"UserMapper.queryById\" 可以 Ctrl+Click 跳到 UserMapper.xml 的 <select id=\"queryById\">，XML 里的 id 也能跳回所有调用点；另带语句 id 补全和编辑区左侧的跳转箭头。"
+authors = ["lihj"]
+license = "Apache-2.0"
+change-notes = "0.2.1 — 示例改为通用命名；0.2.0 — 反向跳转改为按命名空间预热 + 整批缓存，规避编辑器 provider 的 50ms 软预算；XML 侧新增调用点箭头；补齐单元测试。"
+categories = ["frameworks"]
+engines.openidea = "^1.21"
+wasm = "dist/plugin.wasm"
+activation = ["on-command:*"]
+
+[capabilities]
+required = ["project.read"]
+
+[[contributes.providers]]
+kinds = ["definition", "line-markers", "completion"]
+languages = ["java", "xml"]

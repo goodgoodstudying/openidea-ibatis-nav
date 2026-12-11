@@ -1,0 +1,13 @@
+# 构建产物
+/target/
+
+# 本地打包的插件 zip 不需要入库（插件包 = 本目录的 plugin.toml + dist/plugin.wasm）
+*.zip
+*.oiplugin
+
+# 编辑器 / 系统垃圾
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

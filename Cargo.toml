@@ -1,0 +1,25 @@
+[package]
+name = "openidea-plugin-ibatis-nav"
+version = "0.2.1"
+edition = "2024"
+publish = false
+description = "iBATIS 2.x sqlMap navigation for OpenIDEA: jump between Java statement keys and XML statements"
+license = "Apache-2.0"
+
+# 插件独立构建（目标 wasm32-wasip2），不属于任何 IDE workspace。
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# OpenIDEA 插件 SDK（Apache-2.0）。随仓库带上 vendor/ 便于离线构建，来源：
+# https://github.com/l0ng-ai/openidea/tree/v0.1.58/sdk/rust/openidea-plugin
+openidea-plugin = { path = "vendor/openidea-plugin" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
