@@ -78,6 +78,7 @@ SDK 以 `vendor/openidea-plugin` 内联在仓库里（Apache-2.0），拉下来�
 
 ```
 plugin.toml              插件清单
+icon.svg                 市场图标
 dist/plugin.wasm         构建产物（可直接安装）
 src/lib.rs               provider 实现、缓存与预热
 src/sqlmap.rs            sqlMap XML 解析

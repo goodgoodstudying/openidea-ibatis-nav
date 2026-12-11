@@ -1,6 +1,6 @@
 [package]
 name = "openidea-plugin-ibatis-nav"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 publish = false
 description = "iBATIS 2.x sqlMap navigation for OpenIDEA: jump between Java statement keys and XML statements"
