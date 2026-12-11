@@ -473,6 +473,27 @@ class ServiceUserMapper {
         assert_eq!(keys, ["UserMapper.queryById", "UserMapper.queryById", "UserMapper.delete"]);
     }
 
+    /// 回归（评审 P2）：文本块里有中文/emoji 时，provider 入口不能 panic，
+    /// 并且后续的真实语句 key 仍应解析到 XML。
+    #[test]
+    fn definition_survives_a_unicode_text_block() {
+        let mock = openidea_plugin::mock::MockHost::install();
+        mock.add_file("/project/sql/UserMapper.xml", XML);
+        let text = "class T {\n    String sql = \"\"\"\n        中文 😀\n        \"\"\";\n    void f() { dao.queryAll(\"UserMapper.queryById\", map); }\n}\n";
+        let byte = text.find("\"UserMapper.queryById\"").unwrap() + 1 + "UserMapper.".len();
+        let mut positions = Positions::new(text);
+        let at = positions.of(byte);
+        let doc = Document {
+            path: "/project/Service.java".into(),
+            language: "java".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let out = IbatisNavigator::default().definition(&doc, at);
+        assert_eq!(out.len(), 1, "文本块之后的 key 应解析到 XML 语句");
+        assert!(out[0].path.ends_with("UserMapper.xml"));
+    }
+
     #[test]
     fn java_literal_covers_caret() {
         let text = JAVA;

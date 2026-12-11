@@ -49,10 +49,12 @@ pub fn scan_literals(text: &str) -> Vec<Literal> {
             continue;
         }
         if bytes[i] == b'"' {
-            if text[i..].starts_with("\"\"\"") {
-                // 文本块：整段跳过，不做 key 解析。
+            // 文本块：整段跳过，不做 key 解析。整段按**字节**比较三引号，
+            // 不能写 `text[i..]`：文本块内容可能是中文等宽字符，i 会落在
+            // 字符中间，切片直接 panic（并让整个 provider trap）。
+            if bytes[i..].starts_with(b"\"\"\"") {
                 i += 3;
-                while i < bytes.len() && !text[i..].starts_with("\"\"\"") {
+                while i + 3 <= bytes.len() && &bytes[i..i + 3] != b"\"\"\"" {
                     i += 1;
                 }
                 i = (i + 3).min(bytes.len());
@@ -67,7 +69,7 @@ pub fn scan_literals(text: &str) -> Vec<Literal> {
                     _ => i += 1,
                 }
             }
-            let end = i.min(bytes.len());
+            let end = floor_boundary(text, i.min(bytes.len()));
             out.push(Literal { start, end, text: text[start..end].to_owned() });
             if i < bytes.len() && bytes[i] == b'"' {
                 i += 1;
@@ -77,6 +79,15 @@ pub fn scan_literals(text: &str) -> Vec<Literal> {
         i += 1;
     }
     out
+}
+
+/// 不大于 `at` 的最近字符边界：`str` 切片必须落在边界上。
+fn floor_boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
 }
 
 /// `命名空间.语句id` 拆成两段；不符合这个形状的字面量（路径、类名、URL…）直接丢掉。
@@ -151,6 +162,21 @@ public class S {
         assert_eq!(key_of("noDot"), None);
         assert_eq!(key_of("a."), None);
         assert_eq!(key_of(".b"), None);
+    }
+
+    #[test]
+    fn text_block_with_unicode_does_not_panic() {
+        // 回归：文本块里有中文时，旧的按字节切片会在多字节字符中间 panic。
+        let java = "class T {\n    String sql = \"\"\"\n        中文与 emoji 😀\n        \"\"\";\n    void f() { dao.queryAll(\"UserMapper.queryById\", map); }\n}\n";
+        let texts: Vec<String> = scan_literals(java).into_iter().map(|l| l.text).collect();
+        assert!(texts.iter().any(|t| t == "UserMapper.queryById"), "got {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("中文")), "文本块内容不应被当作字面量");
+    }
+
+    #[test]
+    fn unterminated_text_block_is_safe() {
+        let java = "class T { String s = \"\"\" 中文未闭合";
+        let _ = scan_literals(java);
     }
 
     #[test]

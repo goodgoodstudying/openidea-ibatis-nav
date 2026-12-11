@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "openidea-plugin-ibatis-nav"
-version = "0.2.1"
+version = "0.2.4"
 dependencies = [
  "openidea-plugin",
 ]
