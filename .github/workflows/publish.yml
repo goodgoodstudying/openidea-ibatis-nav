@@ -1,0 +1,80 @@
+name: publish
+
+# 用官方 Linux 版 openidea-plugin 在 Ubuntu 上完成"签名打包 + 建 Release"。
+# 本机 Windows 无法从源码编译该 CLI（aws-lc-sys 不支持 mingw），所以放到 CI 里做。
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "keygen = 生成发布者密钥（仅首次，产物需立刻下载保存）; pack = 签名打包并发布 Release"
+        type: choice
+        options: [pack, keygen]
+        default: pack
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 准备 openidea-plugin
+        run: |
+          curl -fsSL -o cli.gz \
+            https://github.com/l0ng-ai/openidea/releases/download/v0.1.58/openidea-plugin-linux-x86_64.gz
+          gunzip -f cli.gz
+          chmod +x cli
+          ./cli --version
+
+      - name: 生成发布者密钥
+        if: inputs.mode == 'keygen'
+        run: |
+          ./cli keygen publisher.key
+          echo "::notice::把上面的 public key 填进 registry 的 publishers/goodgoodstudying.toml；publisher.key 请立刻下载并离线保存，然后删除本次运行的 artifact"
+
+      - name: 上传密钥产物（仅 keygen）
+        if: inputs.mode == 'keygen'
+        uses: actions/upload-artifact@v4
+        with:
+          name: publisher-key
+          path: publisher.key
+          retention-days: 1
+
+      - name: 签名打包
+        if: inputs.mode == 'pack'
+        env:
+          PUBLISHER_KEY_B64: ${{ secrets.PUBLISHER_KEY_B64 }}
+        run: |
+          if [ -z "$PUBLISHER_KEY_B64" ]; then
+            echo "::error::缺少仓库 secret PUBLISHER_KEY_B64（发布者私钥文件内容）"
+            exit 1
+          fi
+          printf '%s' "$PUBLISHER_KEY_B64" > publisher.key
+          ./cli pack . --key publisher.key --publisher goodgoodstudying
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' plugin.toml | head -1)
+          PKG="goodgoodstudying.ibatis-nav-${VERSION}.oiplugin"
+          ./cli check "$PKG"
+          sha256sum "$PKG" | tee sha256.txt
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "PKG=$PKG" >> "$GITHUB_ENV"
+
+      - name: 上传包与摘要
+        if: inputs.mode == 'pack'
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-package
+          path: |
+            goodgoodstudying.ibatis-nav-*.oiplugin
+            sha256.txt
+
+      - name: 建 Release 并挂包
+        if: inputs.mode == 'pack'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${VERSION}" "$PKG" \
+            --title "v${VERSION}" \
+            --notes "iBATIS Navigator ${VERSION}：iBATIS 2.x sqlMap 与 Java 语句 key 双向跳转" \
+            || gh release upload "v${VERSION}" "$PKG" --clobber
