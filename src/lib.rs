@@ -64,8 +64,11 @@ const MAX_HOVER_CHARS: usize = 600;
 #[derive(Default)]
 struct Cache {
     generation: u64,
-    /// 命名空间 → (查询时间, 命中的 XML 路径)。
-    namespaces: BTreeMap<String, (Instant, Option<String>)>,
+    /// 命名空间 → (查询时间, 声明该命名空间的全部 XML 路径；空表示确认没有)。
+    ///
+    /// 多模块仓库里两个模块各有一份同名 namespace 是合法的（各自独立的
+    /// SqlMapClient），所以一个命名空间可能对应多个文件。
+    namespaces: BTreeMap<String, (Instant, Vec<String>)>,
     /// XML 路径 → 已解析内容。
     files: BTreeMap<String, Arc<SqlMap>>,
     /// `命名空间.语句id` → Java 调用点。
@@ -104,60 +107,69 @@ impl IbatisNavigator {
         Some(map)
     }
 
-    /// 命名空间对应的 sqlMap 文件。
+    /// 命名空间对应的**所有** sqlMap 文件。
     ///
     /// 先按文件名猜（`UserMapper` → `**/UserMapper.xml`，走工程索引，最便宜），
     /// 猜不到再在全项目 XML 里搜 `namespace="…"`（命名空间与文件名不一致的工程）。
-    fn sql_map(&mut self, project: &Project, ns: &str) -> Option<(String, Arc<SqlMap>)> {
-        let root = project.root().ok()?;
+    /// 两条路都会把**全部**命中收齐：多模块项目里同名命名空间很常见，只认第一个
+    /// 会让另一个模块的语句被误判成不存在。
+    fn sql_maps(&mut self, project: &Project, ns: &str) -> Vec<(String, Arc<SqlMap>)> {
+        let Ok(root) = project.root() else {
+            return Vec::new();
+        };
         let generation = project.generation().unwrap_or(0);
         self.reset_if_stale(&root, generation);
 
-        if let Some((at, hit)) = self.caches.get(&root).and_then(|c| c.namespaces.get(ns)) {
-            match hit {
-                Some(path) => {
-                    let path = path.clone();
-                    if let Some(map) = self.load(project, &root, &path) {
-                        return Some((path, map));
-                    }
+        if let Some((at, paths)) = self.caches.get(&root).and_then(|c| c.namespaces.get(ns)) {
+            if paths.is_empty() {
+                if at.elapsed() < NEGATIVE_TTL {
+                    return Vec::new();
                 }
-                None if at.elapsed() < NEGATIVE_TTL => return None,
-                None => {}
+            } else {
+                let paths = paths.clone();
+                let hits: Vec<(String, Arc<SqlMap>)> = paths
+                    .iter()
+                    .filter_map(|path| self.load(project, &root, path).map(|map| (path.clone(), map)))
+                    .collect();
+                if !hits.is_empty() {
+                    return hits;
+                }
             }
         }
 
-        let mut hit: Option<(String, Arc<SqlMap>)> = None;
+        let mut paths: Vec<String> = Vec::new();
         if java::is_namespace(ns) {
             for path in project.find_files(&format!("**/{ns}.xml"), 8).unwrap_or_default() {
                 if let Some(map) = self.load(project, &root, &path)
                     && map.namespace.as_ref().is_some_and(|n| n.name == ns)
                 {
-                    hit = Some((path, map));
-                    break;
+                    push_unique(&mut paths, path);
                 }
             }
         }
-        if hit.is_none()
-            && let Ok(found) = project.search_text(&namespace_query(ns), 32)
-        {
+        if let Ok(found) = project.search_text(&namespace_query(ns), 32) {
             for m in &found.matches {
                 let path = m.location.path.clone();
+                if paths.iter().any(|p| *p == path) {
+                    continue;
+                }
                 if let Some(map) = self.load(project, &root, &path)
                     && map.namespace.as_ref().is_some_and(|n| n.name == ns)
                 {
-                    hit = Some((path, map));
-                    break;
+                    push_unique(&mut paths, path);
                 }
             }
         }
 
+        let hits: Vec<(String, Arc<SqlMap>)> =
+            paths.iter().filter_map(|path| self.load(project, &root, path).map(|map| (path.clone(), map))).collect();
         if let Some(cache) = self.caches.get_mut(&root) {
             if cache.namespaces.len() >= MAX_NAMESPACES {
-                cache.namespaces.retain(|_, (at, hit)| hit.is_some() && at.elapsed() < NEGATIVE_TTL);
+                cache.namespaces.retain(|_, (at, paths)| !paths.is_empty() && at.elapsed() < NEGATIVE_TTL);
             }
-            cache.namespaces.insert(ns.to_owned(), (Instant::now(), hit.as_ref().map(|(p, _)| p.clone())));
+            cache.namespaces.insert(ns.to_owned(), (Instant::now(), paths));
         }
-        hit
+        hits
     }
 
     /// 把一个命名空间的全部调用点一次性查好（一条前缀搜索覆盖所有语句）。
@@ -200,7 +212,7 @@ impl IbatisNavigator {
 
         // 该命名空间下没有命中的语句统一记成空结果，避免以后重复搜索。
         let mut empty_keys = Vec::new();
-        if let Some((_, map)) = self.sql_map(project, ns) {
+        for (_, map) in self.sql_maps(project, ns) {
             for stmt in &map.statements {
                 empty_keys.push(format!("{ns}.{}", stmt.name.name));
             }
@@ -253,10 +265,12 @@ impl IbatisNavigator {
                 if let Some(def) = map.result_maps.iter().find(|d| d.name == id) {
                     return vec![Location { path: doc.path.clone(), range: def.range }];
                 }
-            } else if let Some((path, other)) = self.sql_map(&project, &target_ns)
-                && let Some(def) = other.result_maps.iter().find(|d| d.name == id)
-            {
-                return vec![Location { path, range: def.range }];
+            } else {
+                for (path, other) in self.sql_maps(&project, &target_ns) {
+                    if let Some(def) = other.result_maps.iter().find(|d| d.name == id) {
+                        return vec![Location { path, range: def.range }];
+                    }
+                }
             }
         }
         Vec::new()
@@ -276,14 +290,16 @@ impl IbatisNavigator {
             let Some(project) = host::project_of(&doc.path) else {
                 return Vec::new();
             };
-            let Some((path, map)) = self.sql_map(&project, ns) else {
-                return Vec::new();
-            };
-            return map
-                .statements
+            // 同名命名空间可能有多份文件：每一份里的同 id 都给出来。
+            return self
+                .sql_maps(&project, ns)
                 .iter()
-                .filter(|s| s.name.name == id)
-                .map(|s| Location { path: path.clone(), range: s.name.range })
+                .flat_map(|(path, map)| {
+                    map.statements
+                        .iter()
+                        .filter(|s| s.name.name == id)
+                        .map(|s| Location { path: path.clone(), range: s.name.range })
+                })
                 .collect();
         }
         Vec::new()
@@ -305,10 +321,14 @@ impl IbatisNavigator {
                 continue;
             };
             let start = positions.of(lit.start);
-            let Some((path, map)) = self.sql_map(&project, ns) else {
-                continue;
-            };
-            let Some(stmt) = map.statements.iter().find(|s| s.name.name == id) else {
+            let mut hit = None;
+            for (path, map) in self.sql_maps(&project, ns) {
+                if let Some(stmt) = map.statements.iter().find(|s| s.name.name == id) {
+                    hit = Some((path, stmt.name.range));
+                    break;
+                }
+            }
+            let Some((path, range)) = hit else {
                 continue;
             };
             let file = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
@@ -316,7 +336,7 @@ impl IbatisNavigator {
                 line: start.line,
                 icon: Some("implemented".into()),
                 tooltip: format!("跳转到 {file}: {id}"),
-                target: Some(Location { path: path.clone(), range: stmt.name.range }),
+                target: Some(Location { path, range }),
             });
         }
         out
@@ -366,6 +386,13 @@ impl IbatisNavigator {
             });
         }
         out
+    }
+}
+
+/// 去重追加。
+fn push_unique(paths: &mut Vec<String>, path: String) {
+    if !paths.iter().any(|p| *p == path) {
+        paths.push(path);
     }
 }
 
@@ -436,13 +463,12 @@ impl IbatisNavigator {
             let Some(project) = host::project_of(&doc.path) else {
                 return None;
             };
-            let Some((path, map)) = self.sql_map(&project, ns) else {
-                return None;
-            };
-            let Some(stmt) = map.statements.iter().find(|s| s.name.name == id) else {
-                return None;
-            };
-            return Some(Hover::new(statement_markdown(&path, ns, stmt)).range(range));
+            for (path, map) in self.sql_maps(&project, ns) {
+                if let Some(stmt) = map.statements.iter().find(|s| s.name.name == id) {
+                    return Some(Hover::new(statement_markdown(&path, ns, stmt)).range(range));
+                }
+            }
+            return None;
         }
         None
     }
@@ -528,10 +554,15 @@ impl DiagnosticsProvider for IbatisNavigator {
             let Some((ns, id)) = key_of(&lit.text) else {
                 continue;
             };
-            let Some((_, map)) = self.sql_map(&project, ns) else {
+            let maps = self.sql_maps(&project, ns);
+            if maps.is_empty() {
                 continue;
-            };
-            if map.statements.iter().any(|s| s.name.name == id) {
+            }
+            if maps.iter().any(|(_, map)| map.statements.iter().any(|s| s.name.name == id)) {
+                continue;
+            }
+            // 多模块共用同名命名空间：可能真正的声明在没索引到的那一份里，不报警。
+            if maps.len() > 1 {
                 continue;
             }
             let range = positions.range(lit.start, lit.end);
@@ -580,19 +611,20 @@ impl Providers for IbatisNavigator {
             let Some(project) = host::project_of(&doc.path) else {
                 return Vec::new();
             };
-            let Some((_, map)) = self.sql_map(&project, ns) else {
-                return Vec::new();
-            };
-            return map
-                .statements
-                .iter()
-                .filter(|s| s.name.name.starts_with(typed))
-                .map(|s| CompletionItem {
-                    replace: Some(range),
-                    detail: Some(ns.to_owned()),
-                    ..CompletionItem::new(&format!("{ns}.{}", s.name.name), CompletionKind::Function)
-                })
-                .collect();
+            let mut out = Vec::new();
+            for (_, map) in self.sql_maps(&project, ns) {
+                out.extend(
+                    map.statements
+                        .iter()
+                        .filter(|s| s.name.name.starts_with(typed))
+                        .map(|s| CompletionItem {
+                            replace: Some(range),
+                            detail: Some(ns.to_owned()),
+                            ..CompletionItem::new(&format!("{ns}.{}", s.name.name), CompletionKind::Function)
+                        }),
+                );
+            }
+            return out;
         }
         Vec::new()
     }
@@ -696,6 +728,67 @@ class ServiceUserMapper {
         let found = IbatisNavigator::default().diagnostics(&doc);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].message.contains("UserMapper.queryByIde"), "{}", found[0].message);
+    }
+
+    const TWO_MODULES: &str = r#"<sqlMap namespace="UserMapper"><select id="findByEmail">select 'a'</select></sqlMap>"#;
+
+    fn two_modules() -> openidea_plugin::mock::MockHost {
+        let mock = openidea_plugin::mock::MockHost::install();
+        mock.add_file("/project/module-a/sql/UserMapper.xml", TWO_MODULES);
+        mock.add_file(
+            "/project/module-b/sql/UserMapper.xml",
+            r#"<sqlMap namespace="UserMapper"><select id="findById">select 'b'</select></sqlMap>"#,
+        );
+        mock
+    }
+
+    /// 回归（评审 P2）：两个模块各有一份同名 namespace 时，另一个模块里的合法 key
+    /// 不能被当成"语句不存在"。
+    #[test]
+    fn shared_namespace_across_modules_is_not_flagged() {
+        let _mock = two_modules();
+        let text = "class T { void f() { dao.query(\"UserMapper.findById\"); dao.query(\"UserMapper.findByEmail\"); } }";
+        let doc = Document {
+            path: "/project/module-b/Service.java".into(),
+            language: "java".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let found = IbatisNavigator::default().diagnostics(&doc);
+        assert!(found.is_empty(), "不应误报：{found:?}");
+    }
+
+    /// 多份同名命名空间都找不到这个 id 时，无法判断声明在哪一份里，保持安静。
+    #[test]
+    fn ambiguous_namespace_suppresses_the_warning() {
+        let _mock = two_modules();
+        let text = "class T { void f() { dao.query(\"UserMapper.nope\"); } }";
+        let doc = Document {
+            path: "/project/module-b/Service.java".into(),
+            language: "java".into(),
+            version: 1,
+            text: text.into(),
+        };
+        assert!(IbatisNavigator::default().diagnostics(&doc).is_empty());
+    }
+
+    /// 跳转要落到真正声明了这个语句的那一份文件。
+    #[test]
+    fn definition_searches_every_map_of_a_namespace() {
+        let _mock = two_modules();
+        let text = "class T { void f() { dao.query(\"UserMapper.findById\"); } }";
+        let byte = text.find("\"UserMapper.findById\"").unwrap() + 1 + "UserMapper.".len();
+        let mut positions = Positions::new(text);
+        let at = positions.of(byte);
+        let doc = Document {
+            path: "/project/module-b/Service.java".into(),
+            language: "java".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let out = IbatisNavigator::default().definition(&doc, at);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].path.contains("module-b"), "{}", out[0].path);
     }
 
     #[test]

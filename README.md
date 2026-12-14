@@ -127,6 +127,7 @@ vendor/openidea-plugin/  OpenIDEA 插件 SDK（内联）
 - 只认单个字符串字面量；`"UserMapper" + ".query"` 这类拼接不解析。
 - 没有实现 Find Usages / Rename（`definition` 已能列出全部调用点）。
 - 反向跳转依赖文本搜索，注释掉的旧代码里同名字面量也会出现在结果里。
+- 一个命名空间对应多份 sqlMap（多模块同名 namespace）时，跳转和补全会覆盖全部文件；诊断在"多份都不含该 id"时保持安静，避免误报。
 - 插件实例被回收（闲置 5 分钟）后再首次点击 XML，需要重新预热，可能第一次点击无响应、第二次正常。
 
 ## License
