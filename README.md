@@ -87,6 +87,37 @@ src/text.rs              编辑器坐标/字节偏移互转
 vendor/openidea-plugin/  OpenIDEA 插件 SDK（内联）
 ```
 
+## 发布新版本
+
+插件通过社区登记仓库 [l0ng-ai/openidea-plugins](https://github.com/l0ng-ai/openidea-plugins) 上架，发一版走这五步：
+
+1. **改代码并涨版本**：`plugin.toml` 的 `version`、`change-notes` 和 `Cargo.toml` 的 `version` 一起改。
+   包名是 `<id>-<version>.oiplugin`，登记条目也按版本 + sha256 固定，所以版本号必须变。
+2. **构建并推送**：
+   ```bash
+   cargo +stable-x86_64-pc-windows-gnu test
+   cargo +stable-x86_64-pc-windows-gnu build --release --target wasm32-wasip2
+   cp target/wasm32-wasip2/release/openidea_plugin_ibatis_nav.wasm dist/plugin.wasm
+   git commit -am "feat: 0.2.5 …" && git push
+   ```
+3. **跑签名发布工作流**：Actions › `publish` › Run workflow › mode 选 `pack`。
+   它用仓库 secret `PUBLISHER_KEY_B64` 签名、跑 `openidea-plugin check`、建 `v<version>` Release 并挂上 `.oiplugin`。
+   （Windows 本机编不出这个 CLI，所以签名放在 Ubuntu runner 上做。）
+4. **更新登记条目**：在 `l0ng-ai/openidea-plugins` 的 fork 里给
+   `plugins/goodgoodstudying.ibatis-nav.toml` 追加一个 `[[versions]]`：
+   ```toml
+   [[versions]]
+   version = "0.2.5"
+   package = "https://github.com/goodgoodstudying/openidea-ibatis-nav/releases/download/v0.2.5/goodgoodstudying.ibatis-nav-0.2.5.oiplugin"
+   sha256 = "<Release 里显示的 sha256>"
+   ```
+   然后 push、开 PR。旧版本条目按需要保留：每个版本记录它所需的插件 API，IDE 会安装自己能加载的最新一个。
+5. **等合并**：CI 会重新校验 sha256、`check` 和签名；合并后一小时内进入内置索引。
+   IDE 里 **设置 › 插件 › 齿轮菜单 › 重新扫描插件** 可以立即拉到。
+
+只有首次上架需要新增 `publishers/goodgoodstudying.toml`；后续版本只改 `plugins/` 下的条目。
+更换签名密钥时要先让旧钥给新钥背书（`openidea-plugin endorse`），否则已安装用户更新时会看到签名者变更提示。
+
 ## 已知限制
 
 - 只认单个字符串字面量；`"UserMapper" + ".query"` 这类拼接不解析。
