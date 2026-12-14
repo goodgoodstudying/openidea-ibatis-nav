@@ -14,13 +14,28 @@ pub struct Named {
     pub range: Range,
 }
 
+/// 一条语句（`<select id="…">`），带 hover 需要的元信息。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Statement {
+    pub name: Named,
+    /// `select` / `insert` / `update` / `delete` / `statement` / `procedure`
+    pub tag: String,
+    /// iBATIS 2 的 `parameterClass`（MyBatis 写作 `parameterType`）。
+    pub parameter_class: Option<String>,
+    /// iBATIS 2 的 `resultClass`（MyBatis 写作 `resultType`）。
+    pub result_class: Option<String>,
+    pub result_map: Option<String>,
+    /// 标签内的 SQL 原文（已去掉首尾空白）。
+    pub body: String,
+}
+
 /// 一个 sqlMap XML 里我们关心的内容。
 #[derive(Clone, Debug, Default)]
 pub struct SqlMap {
     /// `<sqlMap namespace="…">` / `<mapper namespace="…">`
     pub namespace: Option<Named>,
     /// `<select|insert|update|delete|statement|procedure id="…">`
-    pub statements: Vec<Named>,
+    pub statements: Vec<Statement>,
     /// `<resultMap id="…">`
     pub result_maps: Vec<Named>,
     /// 语句、`result`、`association`、`collection` 上的 `resultMap="…"` 引用。
@@ -74,6 +89,19 @@ fn attr_value(tag: &str, want: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// 语句标签的正文：到对应的结束标签为止；自闭合标签没有正文。
+fn tag_body(text: &str, tag: &str, tag_end: usize) -> String {
+    if text.get(..tag_end).is_some_and(|t| t.trim_end().ends_with('/')) {
+        return String::new();
+    }
+    let from = tag_end + 1;
+    let close = format!("</{tag}");
+    let Some(i) = text.get(from..).and_then(|rest| rest.find(&close)) else {
+        return String::new();
+    };
+    text.get(from..from + i).unwrap_or_default().trim().to_owned()
+}
+
 /// `<` 之后若是注释、CDATA 或处理指令，返回该段结束后的字节位置。
 fn skipped_region(text: &str, start: usize) -> Option<usize> {
     let rest = text.get(start..)?;
@@ -117,7 +145,15 @@ pub fn parse(text: &str) -> SqlMap {
             out.namespace = named("namespace");
         } else if STATEMENT_TAGS.contains(&name.as_str()) {
             if let Some(id) = named("id") {
-                out.statements.push(id);
+                let attr = |a: &str| attr_value(tag, a).map(|(s, e)| tag[s..e].to_owned());
+                out.statements.push(Statement {
+                    name: id,
+                    tag: name.clone(),
+                    parameter_class: attr("parameterClass").or_else(|| attr("parameterType")),
+                    result_class: attr("resultClass").or_else(|| attr("resultType")),
+                    result_map: attr("resultMap"),
+                    body: tag_body(text, &name, tag_end),
+                });
             }
             if let Some(r) = named("resultMap") {
                 out.result_refs.push(r);
@@ -162,7 +198,7 @@ mod tests {
     fn reads_namespace_and_statement_ids() {
         let map = parse(XML);
         assert_eq!(map.namespace.as_ref().map(|n| n.name.as_str()), Some("UserMapper"));
-        let ids: Vec<&str> = map.statements.iter().map(|s| s.name.as_str()).collect();
+        let ids: Vec<&str> = map.statements.iter().map(|s| s.name.name.as_str()).collect();
         assert_eq!(ids, ["queryById", "updateById", "raw"]);
         assert_eq!(map.result_maps[0].name, "baseResult");
         assert_eq!(map.result_refs[0].name, "other");
@@ -171,15 +207,32 @@ mod tests {
     #[test]
     fn single_quoted_attributes_work() {
         let map = parse(XML);
-        assert!(map.statements.iter().any(|s| s.name == "updateById"));
+        assert!(map.statements.iter().any(|s| s.name.name == "updateById"));
     }
 
     #[test]
     fn range_covers_only_the_id() {
         let map = parse(XML);
         let stmt = &map.statements[0];
-        assert_eq!((stmt.range.start.line, stmt.range.start.character), (9, 16));
-        assert_eq!(stmt.range.end.character, 16 + "queryById".len() as u32);
+        assert_eq!((stmt.name.range.start.line, stmt.name.range.start.character), (9, 16));
+        assert_eq!(stmt.name.range.end.character, 16 + "queryById".len() as u32);
+    }
+
+    #[test]
+    fn statement_carries_tag_attributes_and_body() {
+        let map = parse(XML);
+        let stmt = &map.statements[0];
+        assert_eq!(stmt.tag, "select");
+        assert_eq!(stmt.parameter_class.as_deref(), Some("java.util.HashMap"));
+        assert!(stmt.body.starts_with("select * from T_USER"));
+        assert!(stmt.body.ends_with('1'));
+        assert_eq!(map.statements[2].tag, "statement");
+    }
+
+    #[test]
+    fn self_closing_statement_has_no_body() {
+        let map = parse(r#"<sqlMap namespace="N"><select id="a"/></sqlMap>"#);
+        assert_eq!(map.statements[0].body, "");
     }
 
     #[test]
@@ -193,7 +246,7 @@ mod tests {
     <select id="queryById">select 1</select>
 </sqlMap>"#;
         let map = parse(xml);
-        let ids: Vec<&str> = map.statements.iter().map(|s| s.name.as_str()).collect();
+        let ids: Vec<&str> = map.statements.iter().map(|s| s.name.name.as_str()).collect();
         assert_eq!(ids, ["queryById"], "只有真实的语句 id 应被收集");
     }
 
@@ -210,6 +263,6 @@ mod tests {
     fn missing_namespace_is_none() {
         let map = parse("<sqlMap><select id=\"a\"/></sqlMap>");
         assert!(map.namespace.is_none());
-        assert_eq!(map.statements[0].name, "a");
+        assert_eq!(map.statements[0].name.name, "a");
     }
 }

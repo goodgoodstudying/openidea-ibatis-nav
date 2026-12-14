@@ -19,6 +19,10 @@ dao.queryAll("UserMapper.queryById", map);
 | `resultMap` 引用 | `resultMap="x"` / `resultMap="命名空间.x"` → 对应的 `resultMap id` |
 | 补全 | Java 里敲到 `"UserMapper.` 之后，提示该 sqlMap 的语句 id，接受后替换整个字面量 |
 | Gutter 箭头 | Java 侧每个可解析的 key 一个箭头指向 XML；XML 侧每条语句一个箭头指向第一个调用点 |
+| 悬停看 SQL | 光标停在 key 或 XML 语句 id 上，显示标签类型、`parameterClass`/`resultClass`/`resultMap` 和语句正文 |
+| 拼写检查 | 命名空间存在但语句 id 不存在时标黄（命名空间本身找不到时保持安静，避免误报） |
+| 拼接字面量 | `"UserMapper." + "queryById"` 这种跨行拼接也能识别 |
+| 复制语句名 | 命令 **iBATIS Navigator: Copy Statement Reference**，把光标的 `命名空间.语句id` 复制到剪贴板 |
 
 - 语句标签：`select`、`insert`、`update`、`delete`、`statement`、`procedure`
 - 命名空间：`<sqlMap namespace="…">`，同时兼容 MyBatis 风格的 `<mapper namespace="…">`
@@ -33,7 +37,7 @@ OpenIDEA 里任选一种：
 - **Settings › Plugins › Install Plugin from Package File…** → 选仓库里的 `plugin.toml`（也可先压成 zip 选 zip）
 - **Settings › Plugins › Install Plugin from Disk…** → 选本仓库目录
 
-安装时只需授予 `project.read`（读取工程文件，用于定位 XML 和搜索调用点）。仓库自带的 `dist/plugin.wasm` 是可直接安装的构建产物，不装 Rust 也能用。
+安装时授予三项能力：`project.read`（读工程文件，定位 XML 和调用点）、`editor.read`（复制语句名时读取光标位置）、`clipboard`（写入剪贴板）。仓库自带的 `dist/plugin.wasm` 是可直接安装的构建产物，不装 Rust 也能用。
 
 ## 兼容性
 
@@ -44,7 +48,7 @@ OpenIDEA 里任选一种：
 
 ## 实现说明
 
-插件是 **WebAssembly 组件**（OpenIDEA 插件模型），不是 IntelliJ 平台 JAR。用到了三个 provider：`definition`、`line-markers`、`completion`，声明在 `plugin.toml` 里，语言为 `java` 和 `xml`。
+插件是 **WebAssembly 组件**（OpenIDEA 插件模型），不是 IntelliJ 平台 JAR。用到五个 provider：`definition`、`line-markers`、`completion`、`hover`、`diagnostics`，外加一个命令 `copy-reference`，都声明在 `plugin.toml` 里，语言为 `java` 和 `xml`。
 
 两个方向走的是完全不同的数据源，这一点决定了实现：
 

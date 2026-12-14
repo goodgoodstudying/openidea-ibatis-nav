@@ -1,10 +1,10 @@
 id = "goodgoodstudying.ibatis-nav"
 name = "iBATIS Navigator"
-version = "0.2.4"
-description = "iBATIS 2.x sqlMap 双向跳转：Java 里的 \"UserMapper.queryById\" 可以 Ctrl+Click 跳到 UserMapper.xml 的 <select id=\"queryById\">，XML 里的 id 也能跳回所有调用点；另带语句 id 补全和编辑区左侧的跳转箭头。"
+version = "0.3.0"
+description = "iBATIS 2.x sqlMap 导航：Java 里的 \"UserMapper.queryById\" 与 UserMapper.xml 的语句 id 双向 Ctrl+Click；悬停显示 SQL；语句 id 补全；解析不到的 key 标黄；两侧 gutter 箭头；可复制全限定语句名。"
 authors = ["lihj"]
 license = "Apache-2.0"
-change-notes = "0.2.4 — 修复评审提出的两点：Java 文本块含中文时不再因按字节切片而 panic；XML 解析跳过注释/CDATA/处理指令，注释里的旧语句不再成为跳转目标和补全项。0.2.3 — 插件 id 前缀改为与 GitHub 发布者一致；0.2.2 — 增加市场图标；0.2.1 — 示例改为通用命名；0.2.0 — 反向跳转改为按命名空间预热 + 整批缓存，规避编辑器 provider 的 50ms 软预算；XML 侧新增调用点箭头；补齐单元测试。"
+change-notes = "0.3.0 — 新增：悬停显示语句 SQL/参数与结果类型、解析不到的语句 key 标黄、支持 \"NS.\" + \"id\" 拼接字面量、命令 copy-reference 复制全限定语句名。0.2.4 — 修复评审提出的两点：Java 文本块含中文时不再因按字节切片而 panic；XML 解析跳过注释/CDATA/处理指令，注释里的旧语句不再成为跳转目标和补全项。0.2.3 — 插件 id 前缀改为与 GitHub 发布者一致；0.2.2 — 增加市场图标；0.2.1 — 示例改为通用命名；0.2.0 — 反向跳转改为按命名空间预热 + 整批缓存，规避编辑器 provider 的 50ms 软预算；XML 侧新增调用点箭头；补齐单元测试。"
 categories = ["frameworks"]
 icon = "icon.svg"
 engines.openidea = "^1.21"
@@ -12,8 +12,14 @@ wasm = "dist/plugin.wasm"
 activation = ["on-command:*"]
 
 [capabilities]
-required = ["project.read"]
+required = ["project.read", "editor.read", "clipboard"]
+
+[[contributes.commands]]
+id = "copy-reference"
+title = "iBATIS Navigator: Copy Statement Reference"
+category = "iBATIS Navigator"
+when = "editorFocus"
 
 [[contributes.providers]]
-kinds = ["definition", "line-markers", "completion"]
+kinds = ["definition", "line-markers", "completion", "hover", "diagnostics"]
 languages = ["java", "xml"]

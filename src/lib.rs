@@ -17,7 +17,11 @@
 //! * Java 侧字面量 `"命名空间.语句id"` → XML 语句 `id`（Ctrl+Click / Go to Definition）；
 //! * XML 侧语句 `id` → 项目里所有调用点（可多选），`resultMap="…"` → `resultMap id`；
 //! * Java 侧 `"命名空间.` 之后的语句 id 补全；
-//! * 两侧编辑区左侧的 gutter 跳转箭头。
+//! * 两侧编辑区左侧的 gutter 跳转箭头；
+//! * 悬停显示语句的 SQL、参数/结果类型；
+//! * 解析不到的语句 key 标黄；
+//! * `"NS." + "id"` 这类拼接字面量同样支持；
+//! * 命令 `copy-reference`：把光标处的全限定语句名复制到剪贴板。
 //!
 //! 两个方向走的是不同的数据源，这一点决定了实现方式：
 //! * **Java → XML** 只需工程索引（`find_files`）+ 读文件，毫秒级；
@@ -30,9 +34,12 @@ mod java;
 mod sqlmap;
 mod text;
 
+use openidea_plugin::diagnostics::{Diagnostic, DiagnosticsProvider};
+use openidea_plugin::hover::{Hover, HoverProvider};
 use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, LineMarker, Providers};
 use openidea_plugin::{
-    Error, Invocation, Location, Plugin, Position, Project, Range, TextQuery, host, register_plugin,
+    Error, Invocation, Location, NotificationLevel, Plugin, Position, Project, Range, Severity, TextQuery, host,
+    register_plugin,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -50,6 +57,8 @@ const MAX_NAMESPACES: usize = 2048;
 const MAX_USAGES: u32 = 2_000;
 /// 一个文件最多返回多少个 gutter 箭头。
 const MAX_MARKERS: usize = 80;
+/// 悬停卡片里最多显示多少字符的 SQL。
+const MAX_HOVER_CHARS: usize = 600;
 
 /// 一个工程的缓存，工程文件一改（`generation` 变化）整体失效。
 #[derive(Default)]
@@ -193,7 +202,7 @@ impl IbatisNavigator {
         let mut empty_keys = Vec::new();
         if let Some((_, map)) = self.sql_map(project, ns) {
             for stmt in &map.statements {
-                empty_keys.push(format!("{ns}.{}", stmt.name));
+                empty_keys.push(format!("{ns}.{}", stmt.name.name));
             }
         }
         if let Some(cache) = self.caches.get_mut(root) {
@@ -231,8 +240,8 @@ impl IbatisNavigator {
         let Some(project) = host::project_of(&doc.path) else {
             return Vec::new();
         };
-        if let Some(stmt) = map.statements.iter().find(|s| contains(s.range, at)) {
-            return self.usages(&project, &ns, &stmt.name);
+        if let Some(stmt) = map.statements.iter().find(|s| contains(s.name.range, at)) {
+            return self.usages(&project, &ns, &stmt.name.name);
         }
         // `resultMap="x"` 或 `resultMap="命名空间.x"`：本文件或另一个 sqlMap 里的定义。
         if let Some(r) = map.result_refs.iter().find(|r| contains(r.range, at)) {
@@ -255,7 +264,7 @@ impl IbatisNavigator {
 
     /// Java 里的 `"命名空间.语句id"` → XML 语句 id。
     fn java_definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
-        let literals = scan_literals(&doc.text);
+        let literals = java::scan_merged(&doc.text);
         let mut positions = Positions::new(&doc.text);
         for lit in &literals {
             if !contains(positions.range(lit.start, lit.end), at) {
@@ -273,8 +282,8 @@ impl IbatisNavigator {
             return map
                 .statements
                 .iter()
-                .filter(|s| s.name == id)
-                .map(|s| Location { path: path.clone(), range: s.range })
+                .filter(|s| s.name.name == id)
+                .map(|s| Location { path: path.clone(), range: s.name.range })
                 .collect();
         }
         Vec::new()
@@ -285,7 +294,7 @@ impl IbatisNavigator {
         let Some(project) = host::project_of(&doc.path) else {
             return Vec::new();
         };
-        let literals = scan_literals(&doc.text);
+        let literals = java::scan_merged(&doc.text);
         let mut positions = Positions::new(&doc.text);
         let mut out = Vec::new();
         for lit in &literals {
@@ -299,7 +308,7 @@ impl IbatisNavigator {
             let Some((path, map)) = self.sql_map(&project, ns) else {
                 continue;
             };
-            let Some(stmt) = map.statements.iter().find(|s| s.name == id) else {
+            let Some(stmt) = map.statements.iter().find(|s| s.name.name == id) else {
                 continue;
             };
             let file = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
@@ -307,7 +316,7 @@ impl IbatisNavigator {
                 line: start.line,
                 icon: Some("implemented".into()),
                 tooltip: format!("跳转到 {file}: {id}"),
-                target: Some(Location { path: path.clone(), range: stmt.range }),
+                target: Some(Location { path: path.clone(), range: stmt.name.range }),
             });
         }
         out
@@ -345,14 +354,14 @@ impl IbatisNavigator {
             if out.len() >= MAX_MARKERS {
                 break;
             }
-            let Some(first) = cache.usages.get(&format!("{ns}.{}", stmt.name)).and_then(|v| v.first()) else {
+            let Some(first) = cache.usages.get(&format!("{ns}.{}", stmt.name.name)).and_then(|v| v.first()) else {
                 continue;
             };
             let file = first.path.rsplit(['/', '\\']).next().unwrap_or(&first.path).to_owned();
             out.push(LineMarker {
-                line: stmt.range.start.line,
+                line: stmt.name.range.start.line,
                 icon: Some("implementing".into()),
-                tooltip: format!("{} 处调用，跳转到 {file}:{}", cache.usages[&format!("{ns}.{}", stmt.name)].len(), first.range.start.line + 1),
+                tooltip: format!("{} 处调用，跳转到 {file}:{}", cache.usages[&format!("{ns}.{}", stmt.name.name)].len(), first.range.start.line + 1),
                 target: Some(first.clone()),
             });
         }
@@ -375,6 +384,163 @@ fn namespace_query(ns: &str) -> TextQuery {
         case_sensitive: true,
         include: vec!["**/*.xml".into()],
         ..Default::default()
+    }
+}
+
+/// 语句的悬停卡片：标签、参数/结果类型、SQL 正文。
+fn statement_markdown(path: &str, ns: &str, stmt: &sqlmap::Statement) -> String {
+    let mut md = format!("**`{ns}.{}`** · `{}`\n\n", stmt.name.name, stmt.tag);
+    let mut attrs = Vec::new();
+    if let Some(p) = &stmt.parameter_class {
+        attrs.push(format!("parameterClass: `{p}`"));
+    }
+    if let Some(r) = &stmt.result_class {
+        attrs.push(format!("resultClass: `{r}`"));
+    }
+    if let Some(r) = &stmt.result_map {
+        attrs.push(format!("resultMap: `{r}`"));
+    }
+    if !attrs.is_empty() {
+        md.push_str(&attrs.join(" · "));
+        md.push_str("\n\n");
+    }
+    if !stmt.body.is_empty() {
+        let body: String = stmt.body.chars().take(MAX_HOVER_CHARS).collect();
+        md.push_str("```sql\n");
+        md.push_str(&body);
+        if stmt.body.chars().count() > MAX_HOVER_CHARS {
+            md.push_str("\n…");
+        }
+        md.push_str("\n```\n\n");
+    }
+    md.push_str(&format!("`{}`", file_name(path)));
+    md
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+impl IbatisNavigator {
+    fn java_hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
+        let literals = java::scan_merged(&doc.text);
+        let mut positions = Positions::new(&doc.text);
+        for lit in &literals {
+            let range = positions.range(lit.start, lit.end);
+            if !contains(range, at) {
+                continue;
+            }
+            let Some((ns, id)) = key_of(&lit.text) else {
+                return None;
+            };
+            let Some(project) = host::project_of(&doc.path) else {
+                return None;
+            };
+            let Some((path, map)) = self.sql_map(&project, ns) else {
+                return None;
+            };
+            let Some(stmt) = map.statements.iter().find(|s| s.name.name == id) else {
+                return None;
+            };
+            return Some(Hover::new(statement_markdown(&path, ns, stmt)).range(range));
+        }
+        None
+    }
+
+    fn xml_hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
+        let map = sqlmap::parse(&doc.text);
+        if let Some(stmt) = map.statements.iter().find(|s| contains(s.name.range, at)) {
+            let ns = map.namespace.as_ref().map(|n| n.name.as_str()).unwrap_or_default();
+            return Some(Hover::new(statement_markdown(&doc.path, ns, stmt)).range(stmt.name.range));
+        }
+        if let Some(r) = map.result_refs.iter().find(|r| contains(r.range, at)) {
+            return Some(Hover::new(format!("**resultMap** `{}`", r.name)).range(r.range));
+        }
+        None
+    }
+
+    /// 把光标处的语句名复制到剪贴板（命令 `copy-reference`）。
+    fn copy_reference(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let editor = ctx.editor().ok_or("没有打开的编辑器")?;
+        let language = editor.language();
+        let doc = editor.document()?;
+        let caret = editor.selections()?.first().map(|r| r.start).ok_or("没有光标位置")?;
+
+        let value = if language == "xml" {
+            let map = sqlmap::parse(&doc.text);
+            let ns = map.namespace.as_ref().map(|n| n.name.clone());
+            map.statements
+                .iter()
+                .find(|s| contains(s.name.range, caret))
+                .and_then(|s| ns.as_ref().map(|ns| format!("{ns}.{}", s.name.name)))
+        } else {
+            let literals = java::scan_merged(&doc.text);
+            let mut positions = Positions::new(&doc.text);
+            let mut found = None;
+            for lit in &literals {
+                let range = positions.range(lit.start, lit.end);
+                if contains(range, caret)
+                    && let Some((ns, id)) = key_of(&lit.text)
+                {
+                    found = Some(format!("{ns}.{id}"));
+                    break;
+                }
+            }
+            found
+        };
+
+        let Some(value) = value else {
+            host::notify(NotificationLevel::Warning, "iBATIS Navigator", "光标不在 iBATIS 语句 key 上");
+            return Ok(None);
+        };
+        host::copy_to_clipboard(&value)?;
+        host::notify(NotificationLevel::Info, "iBATIS Navigator", &format!("已复制 {value}"));
+        Ok(None)
+    }
+}
+
+impl HoverProvider for IbatisNavigator {
+    fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
+        if doc.language == "xml" {
+            self.xml_hover(doc, at)
+        } else if doc.language == "java" {
+            self.java_hover(doc, at)
+        } else {
+            None
+        }
+    }
+}
+
+impl DiagnosticsProvider for IbatisNavigator {
+    /// 命名空间存在、但语句 id 不存在时标黄。命名空间本身找不到时保持安静 ——
+    /// 那可能指向别的模块或外部配置，误报比漏报更烦。
+    fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
+        if doc.language != "java" {
+            return Vec::new();
+        }
+        let Some(project) = host::project_of(&doc.path) else {
+            return Vec::new();
+        };
+        let literals = java::scan_merged(&doc.text);
+        let mut positions = Positions::new(&doc.text);
+        let mut out = Vec::new();
+        for lit in &literals {
+            let Some((ns, id)) = key_of(&lit.text) else {
+                continue;
+            };
+            let Some((_, map)) = self.sql_map(&project, ns) else {
+                continue;
+            };
+            if map.statements.iter().any(|s| s.name.name == id) {
+                continue;
+            }
+            let range = positions.range(lit.start, lit.end);
+            out.push(Diagnostic {
+                code: Some("ibatis-unresolved".into()),
+                ..Diagnostic::new(range, Severity::Warning, format!("sqlMap 里没有语句 {ns}.{id}"))
+            });
+        }
+        out
     }
 }
 
@@ -420,11 +586,11 @@ impl Providers for IbatisNavigator {
             return map
                 .statements
                 .iter()
-                .filter(|s| s.name.starts_with(typed))
+                .filter(|s| s.name.name.starts_with(typed))
                 .map(|s| CompletionItem {
                     replace: Some(range),
                     detail: Some(ns.to_owned()),
-                    ..CompletionItem::new(&format!("{ns}.{}", s.name), CompletionKind::Function)
+                    ..CompletionItem::new(&format!("{ns}.{}", s.name.name), CompletionKind::Function)
                 })
                 .collect();
         }
@@ -433,12 +599,15 @@ impl Providers for IbatisNavigator {
 }
 
 impl Plugin for IbatisNavigator {
-    fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
-        Err(Error::NotFound(format!("command {id}")))
+    fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+        match id {
+            "copy-reference" => self.copy_reference(ctx),
+            _ => Err(Error::NotFound(format!("command {id}"))),
+        }
     }
 }
 
-register_plugin!(IbatisNavigator, providers);
+register_plugin!(IbatisNavigator, providers, hover, diagnostics);
 
 #[cfg(test)]
 mod tests {
@@ -492,6 +661,41 @@ class ServiceUserMapper {
         let out = IbatisNavigator::default().definition(&doc, at);
         assert_eq!(out.len(), 1, "文本块之后的 key 应解析到 XML 语句");
         assert!(out[0].path.ends_with("UserMapper.xml"));
+    }
+
+    #[test]
+    fn hover_shows_the_statement_sql() {
+        let mock = openidea_plugin::mock::MockHost::install();
+        mock.add_file("/project/sql/UserMapper.xml", XML);
+        let doc = Document {
+            path: "/project/Service.java".into(),
+            language: "java".into(),
+            version: 1,
+            text: JAVA.into(),
+        };
+        let byte = JAVA.find("\"UserMapper.queryById\"").unwrap() + 1 + "UserMapper.".len();
+        let mut positions = Positions::new(JAVA);
+        let at = positions.of(byte);
+        let hover = IbatisNavigator::default().hover(&doc, at).expect("应有悬停内容");
+        assert!(hover.markdown.contains("UserMapper.queryById"), "{}", hover.markdown);
+        assert!(hover.markdown.contains("```sql"), "{}", hover.markdown);
+        assert!(hover.markdown.contains("UserMapper.xml"), "{}", hover.markdown);
+    }
+
+    #[test]
+    fn diagnostics_flag_only_unknown_statement_ids() {
+        let mock = openidea_plugin::mock::MockHost::install();
+        mock.add_file("/project/sql/UserMapper.xml", XML);
+        let text = "class T {\n    void f() {\n        dao.query(\"UserMapper.queryById\");\n        dao.query(\"UserMapper.queryByIde\");\n        java.util.HashMap m = null;\n    }\n}\n";
+        let doc = Document {
+            path: "/project/Service.java".into(),
+            language: "java".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let found = IbatisNavigator::default().diagnostics(&doc);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].message.contains("UserMapper.queryByIde"), "{}", found[0].message);
     }
 
     #[test]

@@ -90,6 +90,40 @@ fn floor_boundary(text: &str, at: usize) -> usize {
     at
 }
 
+/// 把 `"NS." + "id"`、`"NS." +\n  "id"` 这类相邻字面量拼成一个 key。
+///
+/// 返回的 `start`/`end` 覆盖整个拼接表达式的内容区间，光标落在任意一段上都算命中。
+pub fn scan_merged(text: &str) -> Vec<Literal> {
+    let raw = scan_literals(text);
+    let mut out: Vec<Literal> = Vec::with_capacity(raw.len());
+    let mut iter = raw.into_iter().peekable();
+    while let Some(mut lit) = iter.next() {
+        while let Some(next) = iter.peek() {
+            match text.get(lit.end..next.start) {
+                Some(gap) if joins(gap) => {
+                    lit.text.push_str(&next.text);
+                    lit.end = next.end;
+                    iter.next();
+                }
+                _ => break,
+            }
+        }
+        out.push(lit);
+    }
+    out
+}
+
+/// 两个字面量之间的空隙是否只是一个 `+`（允许换行和空白）。
+fn joins(gap: &str) -> bool {
+    let Some(rest) = gap.strip_prefix('"') else {
+        return false;
+    };
+    let Some(mid) = rest.strip_suffix('"') else {
+        return false;
+    };
+    mid.matches('+').count() == 1 && mid.chars().all(|c| c == '+' || c.is_whitespace())
+}
+
 /// `命名空间.语句id` 拆成两段；不符合这个形状的字面量（路径、类名、URL…）直接丢掉。
 pub fn key_of(literal: &str) -> Option<(&str, &str)> {
     let (ns, id) = literal.rsplit_once('.')?;
@@ -177,6 +211,26 @@ public class S {
     fn unterminated_text_block_is_safe() {
         let java = "class T { String s = \"\"\" 中文未闭合";
         let _ = scan_literals(java);
+    }
+
+    #[test]
+    fn merges_concatenated_literals() {
+        let java = r#"class T {
+    void f() {
+        dao.queryAll("UserMapper." + "queryById", map);
+        dao.queryAll("UserMapper."
+                + "queryById", map);
+        dao.queryAll("UserMapper." + suffix, map);
+        dao.queryAll("a" + "b" + "c", map);
+    }
+}"#;
+        let texts: Vec<String> = scan_merged(java).into_iter().map(|l| l.text).collect();
+        assert!(texts.contains(&"UserMapper.queryById".to_owned()), "got {texts:?}");
+        assert!(texts.contains(&"abc".to_owned()));
+        // `+ suffix` 不是字面量：前半段保持原样，不与后面的字面量拼接
+        assert_eq!(texts.iter().filter(|t| t.as_str() == "UserMapper.").count(), 1, "got {texts:?}");
+        // 单字面量时不应改变结果
+        assert_eq!(scan_merged(JAVA).len(), scan_literals(JAVA).len());
     }
 
     #[test]
